@@ -62,6 +62,9 @@ The tests name these rules.
 - **CLITIER-06**: `validate` reports a T3 entry without `whenNeeded`, more than 7 T1 commands, more than 3 T1 options on one command or among the global ones, a name declared twice, a declared `--help`, and a command's option that repeats a global one.
 - **CLITIER-07**: `assertSpec` stops compilation and names the broken rule.
 - **CLITIER-08**: values are read from `--x=v`, `--x:v`, `--x v`, `-x v`, `-xv` and `-x=v`; flags cluster (`-vq`). A written empty value (`--x=`) is empty, not missing. `-` alone and everything after `--` are positionals. A value given to a flag, a missing value, and `--help=` with anything but `all` or `json` are errors.
+- **CLITIER-10**: `cmd(..., commands = @[...])` puts commands under a command. Their names are read in turn; `Parsed.command` is the path joined by spaces (`"plugin run"`). A command's options also apply to the commands under it. An option of a command below, given to the one above, is an error naming its command. A command with commands under it and no name after it is itself the command.
+- **CLITIER-11**: `--help` and `--help=all` show commands two levels down from where they are asked. `--help=all:N` shows N levels, `--help=all:0` every level; the rest are counted at the end. `--help=json` always has every level.
+- **CLITIER-12**: `validate` also reports, at every level, a command with commands under it that declares positionals, an option that repeats one of a command above or a global one, more than 7 T1 commands under one command, and a name declared twice under one command.
 - **CLITIER-09**: a `required` option appears in `--help` whatever its tier and does not count toward the T1 limit; leaving it out is an error. A flag or a T3 option cannot be required.
 
 ## Building

@@ -37,6 +37,7 @@ type
     help*: string
     whenNeeded*: string
     options*: seq[OptSpec]
+    commands*: seq[CmdSpec] ## commands under this one; a command with them takes no positionals
 
   EnvSpec* = object
     name*: string
@@ -74,7 +75,8 @@ type
   Parsed* = object
     status*: ParseStatus
     view*: HelpView
-    command*: string            ## "" when the CLI has no subcommands or none was given
+    command*: string            ## the path of commands, joined by spaces ("plugin run"); "" when none was given
+    depth*: int                 ## for psHelp: how many levels of commands to show, 0 for every level
     values*: seq[(string, string)] ## (long name, value); a flag has value "true"
     positionals*: seq[string]
     error*: string              ## what went wrong, for a person
@@ -83,6 +85,7 @@ type
 const
   MaxT1Commands* = 7  ## more than this and a person cannot hold the list
   MaxT1Options* = 3   ## per command, and separately for the global options
+  DefaultHelpDepth* = 2 ## levels of commands a help shows unless --help=all:N says otherwise
 
 proc opt*(name: string; tier: Tier; help: string; value = ""; default = "";
           env = ""; whenNeeded = ""; short = '\0'; required = false): OptSpec {.raises: [].} =
@@ -91,9 +94,10 @@ proc opt*(name: string; tier: Tier; help: string; value = ""; default = "";
           default: default, env: env, whenNeeded: whenNeeded, required: required)
 
 proc cmd*(name: string; tier: Tier; help: string; args = "";
-          options: seq[OptSpec] = @[]; whenNeeded = ""): CmdSpec {.raises: [].} =
+          options: seq[OptSpec] = @[]; whenNeeded = "";
+          commands: seq[CmdSpec] = @[]): CmdSpec {.raises: [].} =
   CmdSpec(name: name, tier: tier, args: args, help: help,
-          whenNeeded: whenNeeded, options: options)
+          whenNeeded: whenNeeded, options: options, commands: commands)
 
 proc envVar*(name: string; tier: Tier; help: string; whenNeeded = ""): EnvSpec {.raises: [].} =
   EnvSpec(name: name, tier: tier, help: help, whenNeeded: whenNeeded)
@@ -103,48 +107,62 @@ proc exitCode*(code: int; meaning: string): ExitSpec {.raises: [].} =
 
 # ---------------------------------------------------------------- validation
 
-proc validate*(spec: CliSpec): seq[string] {.raises: [].} =
-  ## Every way the declaration breaks the rules (CLITIER-06, CLITIER-09).
-  ## Empty when it keeps them.
-  proc checkOpts(where: string; opts: seq[OptSpec]; errs: var seq[string]) =
-    var seen = initHashSet[string]()
-    var nT1 = 0
-    for o in opts:
-      if o.name.len == 0 or o.name.startsWith("-"):
-        errs.add where & ": option name '" & o.name & "' must be non-empty and without dashes"
-      if o.name in seen: errs.add where & ": option --" & o.name & " is declared twice"
-      seen.incl o.name
-      if o.name == "help": errs.add where & ": --help is reserved"
-      if o.help.len == 0: errs.add where & ": option --" & o.name & " has no help"
-      if o.tier == t3 and o.whenNeeded.len == 0:
-        errs.add where & ": T3 option --" & o.name & " does not say when it is needed"
-      if o.tier == t1 and not o.required: inc nT1
-      if o.required and o.value.len == 0:
-        errs.add where & ": required option --" & o.name & " must take a value"
-      if o.required and o.tier == t3:
-        errs.add where & ": required option --" & o.name & " cannot be T3; a person must see it"
-    if nT1 > MaxT1Options:
-      errs.add where & ": " & $nT1 & " T1 options; at most " & $MaxT1Options
-
-  checkOpts("global", spec.global, result)
-  var globalNames = initHashSet[string]()
-  for o in spec.global: globalNames.incl o.name
+proc checkOpts(where: string; opts: seq[OptSpec]; errs: var seq[string]) {.raises: [].} =
   var seen = initHashSet[string]()
   var nT1 = 0
-  for c in spec.commands:
-    if c.name.len == 0: result.add "a command has no name"
-    if c.name in seen: result.add "command " & c.name & " is declared twice"
+  for o in opts:
+    if o.name.len == 0 or o.name.startsWith("-"):
+      errs.add where & ": option name '" & o.name & "' must be non-empty and without dashes"
+    if o.name in seen: errs.add where & ": option --" & o.name & " is declared twice"
+    seen.incl o.name
+    if o.name == "help": errs.add where & ": --help is reserved"
+    if o.help.len == 0: errs.add where & ": option --" & o.name & " has no help"
+    if o.tier == t3 and o.whenNeeded.len == 0:
+      errs.add where & ": T3 option --" & o.name & " does not say when it is needed"
+    if o.tier == t1 and not o.required: inc nT1
+    if o.required and o.value.len == 0:
+      errs.add where & ": required option --" & o.name & " must take a value"
+    if o.required and o.tier == t3:
+      errs.add where & ": required option --" & o.name & " cannot be T3; a person must see it"
+  if nT1 > MaxT1Options:
+    errs.add where & ": " & $nT1 & " T1 options; at most " & $MaxT1Options
+
+proc checkCmds(cs: seq[CmdSpec]; prefix: string; inherited: seq[(string, string)];
+               errs: var seq[string]) {.raises: [].} =
+  ## inherited: (option name, the command that declares it; "" for a global one).
+  var seen = initHashSet[string]()
+  var nT1 = 0
+  for c in cs:
+    let full = (if prefix.len > 0: prefix & " " else: "") & c.name
+    if c.name.len == 0: errs.add "a command has no name"
+    if c.name in seen: errs.add "command " & full & " is declared twice"
     seen.incl c.name
-    if c.help.len == 0: result.add "command " & c.name & " has no help"
+    if c.help.len == 0: errs.add "command " & full & " has no help"
     if c.tier == t3 and c.whenNeeded.len == 0:
-      result.add "T3 command " & c.name & " does not say when it is needed"
+      errs.add "T3 command " & full & " does not say when it is needed"
     if c.tier == t1: inc nT1
-    checkOpts("command " & c.name, c.options, result)
+    if c.commands.len > 0 and c.args.len > 0:
+      errs.add "command " & full & " has commands, so it cannot take " & c.args
+    checkOpts("command " & full, c.options, errs)
+    var below = inherited
     for o in c.options:
-      if o.name in globalNames:
-        result.add "command " & c.name & ": --" & o.name & " is also a global option"
+      for (name, owner) in inherited:
+        if o.name == name:
+          errs.add "command " & full & ": --" & o.name &
+            (if owner.len == 0: " is also a global option" else: " is also an option of " & owner)
+      below.add (o.name, full)
+    checkCmds(c.commands, full, below, errs)
   if nT1 > MaxT1Commands:
-    result.add $nT1 & " T1 commands; at most " & $MaxT1Commands
+    errs.add (if prefix.len > 0: "under " & prefix & ": " else: "") &
+      $nT1 & " T1 commands; at most " & $MaxT1Commands
+
+proc validate*(spec: CliSpec): seq[string] {.raises: [].} =
+  ## Every way the declaration breaks the rules (CLITIER-06, CLITIER-09, CLITIER-12).
+  ## Empty when it keeps them.
+  checkOpts("global", spec.global, result)
+  var inherited: seq[(string, string)]
+  for o in spec.global: inherited.add (o.name, "")
+  checkCmds(spec.commands, "", inherited, result)
   for e in spec.env:
     if e.tier == t3 and e.whenNeeded.len == 0:
       result.add "T3 variable " & e.name & " does not say when it is needed"
@@ -158,11 +176,6 @@ template assertSpec*(spec: static CliSpec) =
 
 # ---------------------------------------------------------------- parsing
 
-proc findCmd(spec: CliSpec; name: string): int {.raises: [].} =
-  for i, c in spec.commands:
-    if c.name == name: return i
-  -1
-
 proc nearest(name: string; candidates: openArray[string]): string {.raises: [].} =
   ## The closest candidate within two edits or a third of the name's length, else "".
   ## Two, so that one swapped pair of letters ("lsit") still finds its name.
@@ -174,9 +187,51 @@ proc nearest(name: string; candidates: openArray[string]): string {.raises: [].}
       result = c
   if best > max(2, name.len div 3): result = ""
 
-proc optionsFor(spec: CliSpec; cmdIdx: int): seq[OptSpec] {.raises: [].} =
+proc childrenAt(spec: CliSpec; path: seq[int]): seq[CmdSpec] {.raises: [].} =
+  ## The commands under the command at path; the top commands for an empty path.
+  result = spec.commands
+  for k in path:
+    # through a copy: `result = result[k].commands` moves the field and then
+    # runs =wasMoved on result[k], which by then is the new seq (Nim 2.4.4, ORC)
+    let next = result[k].commands
+    result = next
+
+proc nodeAt(spec: CliSpec; path: seq[int]): CmdSpec {.raises: [].} =
+  ## path must not be empty.
+  var cs = spec.commands
+  for i, k in path:
+    if i == path.high: return cs[k]
+    let next = cs[k].commands  # through a copy, as in childrenAt
+    cs = next
+
+proc optionsFor(spec: CliSpec; path: seq[int]): seq[OptSpec] {.raises: [].} =
+  ## The global options, then those of each command on the path, outermost first.
   result = spec.global
-  if cmdIdx >= 0: result.add spec.commands[cmdIdx].options
+  var cs = spec.commands
+  for k in path:
+    result.add cs[k].options
+    let next = cs[k].commands  # through a copy, as in childrenAt
+    cs = next
+
+proc findPath(spec: CliSpec; command: string): (bool, seq[int]) {.raises: [].} =
+  ## The path of the command named by its words ("plugin run"); "" is the top.
+  if command.len == 0: return (true, @[])
+  var cs = spec.commands
+  var path: seq[int]
+  for word in command.split(' '):
+    var k = -1
+    for i, c in cs:
+      if c.name == word: k = i
+    if k < 0: return (false, @[])
+    path.add k
+    let next = cs[k].commands  # through a copy, as in childrenAt
+    cs = next
+  (true, path)
+
+proc collectOptions(cs: seq[CmdSpec]; acc: var seq[OptSpec]) {.raises: [].} =
+  for c in cs:
+    acc.add c.options
+    collectOptions(c.commands, acc)
 
 proc get*(p: Parsed; name: string; default = ""): string {.raises: [].} =
   ## The last value given for --name, else default.
@@ -198,31 +253,52 @@ proc lookup(opts: openArray[OptSpec]; key: string; isShort: bool): int {.raises:
       return i
   -1
 
-proc ownersOf(spec: CliSpec; key: string; isShort: bool): seq[string] {.raises: [].} =
-  ## The commands that declare the option.
-  for c in spec.commands:
-    if lookup(c.options, key, isShort) >= 0: result.add c.name
+proc ownersOf(cs: seq[CmdSpec]; prefix, key: string; isShort: bool;
+              acc: var seq[string]) {.raises: [].} =
+  ## The commands, by their path, that declare the option.
+  for c in cs:
+    let full = (if prefix.len > 0: prefix & " " else: "") & c.name
+    if lookup(c.options, key, isShort) >= 0: acc.add full
+    ownersOf(c.commands, full, key, isShort, acc)
+
+proc helpRequest(val: string): (bool, HelpView, int) {.raises: [].} =
+  ## What --help=<val> asks for: (understood, view, depth).
+  case val
+  of "": return (true, hvHuman, DefaultHelpDepth)
+  of "all": return (true, hvAll, DefaultHelpDepth)
+  of "json": return (true, hvJson, 0)
+  else: discard
+  let digits = if val.startsWith("all:"): val[4 .. ^1] else: ""
+  # Three digits are more levels than any command line has, and cannot overflow.
+  if digits.len notin 1 .. 3: return (false, hvHuman, 0)
+  var n = 0
+  for ch in digits:
+    if ch notin {'0' .. '9'}: return (false, hvHuman, 0)
+    n = n * 10 + (ord(ch) - ord('0'))
+  (true, hvAll, n)
 
 proc parse*(spec: CliSpec; argv: seq[string]): Parsed {.raises: [].} =
-  ## Reads argv against the declaration. The first positional is the command
-  ## when the CLI has commands. Options may come before or after it.
+  ## Reads argv against the declaration. While the command reached has
+  ## commands under it, the next positional names one of them. Options may
+  ## come before or after the commands; a command's options also apply to
+  ## the commands under it.
   ##
   ## - `--x=v`, `--x:v` and `--x v` give x the value v; v may be empty (`--x=`, `--x ""`)
   ## - `-x v`, `-xv`, `-x=v` and `-x:v` likewise; flags cluster (`-vq`)
   ## - `-` alone is a positional (standard input); after `--` everything is positional
   ## - a value option at the end of argv with nothing after it is missing its value
   var all: seq[OptSpec] = spec.global
-  for c in spec.commands: all.add c.options
-  var cmdIdx = -1
-  # (name, value, hasValue, isShort, shown)
+  collectOptions(spec.commands, all)
+  var path: seq[int]
+  var words: seq[string]
   var seen: seq[tuple[key, val: string, hasVal, isShort: bool]]
   var i = 0
   var onlyPositionals = false
   proc takesValue(key: string; isShort: bool): bool =
     # Two commands may use one name for a flag and for a value option, so the
-    # command, once it is known, decides. Before it, any command's option will do.
-    if cmdIdx >= 0:
-      let own = spec.optionsFor(cmdIdx)
+    # commands reached so far decide. Before them, any command's option will do.
+    if path.len > 0:
+      let own = spec.optionsFor(path)
       let k = lookup(own, key, isShort)
       if k >= 0: return own[k].value.len > 0
     let k = lookup(all, key, isShort)
@@ -231,15 +307,21 @@ proc parse*(spec: CliSpec; argv: seq[string]): Parsed {.raises: [].} =
     let a = argv[i]
     inc i
     if onlyPositionals or a == "-" or a.len == 0 or a[0] != '-':
-      if spec.commands.len > 0 and cmdIdx < 0 and not onlyPositionals:
-        cmdIdx = spec.findCmd(a)
-        if cmdIdx < 0:
+      let kids = spec.childrenAt(path)
+      if kids.len > 0 and not onlyPositionals:
+        var k = -1
+        for idx, c in kids:
+          if c.name == a: k = idx
+        if k < 0:
           var names: seq[string]
-          for c in spec.commands: names.add c.name
-          return Parsed(status: psUnknownCommand, command: a,
-                        error: "unknown command: " & a,
+          for c in kids: names.add c.name
+          let tried = (words & @[a]).join(" ")
+          return Parsed(status: psUnknownCommand, command: tried,
+                        error: "unknown command: " & tried,
                         suggestion: nearest(a, names))
-        result.command = a
+        path.add k
+        words.add a
+        result.command = words.join(" ")
       else:
         result.positionals.add a
       continue
@@ -278,33 +360,32 @@ proc parse*(spec: CliSpec; argv: seq[string]): Parsed {.raises: [].} =
         else:
           seen.add (k, "", false, true)
 
-  let known = spec.optionsFor(cmdIdx)
+  let known = spec.optionsFor(path)
   var takenH = false
   for o in known:
     if o.short == 'h': takenH = true
   for (key, val, hasVal, isShort) in seen:
     if (not isShort and key == "help") or (isShort and key == "h" and not takenH):
-      let view = case val
-        of "": hvHuman
-        of "all": hvAll
-        of "json": hvJson
-        else:
-          return Parsed(status: psBadHelpView, command: result.command,
-                        error: "--help takes nothing, =all or =json, not =" & val)
+      let (understood, view, depth) = helpRequest(val)
+      if not understood:
+        return Parsed(status: psBadHelpView, command: result.command,
+                      error: "--help takes nothing, =all, =all:<depth> or =json, not =" & val)
       result.status = psHelp
       result.view = view
+      result.depth = depth
       return
   for (key, val, hasVal, isShort) in seen:
     let found = lookup(known, key, isShort)
     let shown = (if isShort: "-" else: "--") & key
     if found < 0:
-      # Only names that would be accepted here: before the command is given, any
-      # command's option; after it, the options of that command.
+      # Only names that would be accepted here: before any command, any
+      # command's option; after one, the options of the commands reached.
       var names: seq[string]
-      for o in (if cmdIdx >= 0: known else: all): names.add o.name
+      for o in (if path.len > 0: known else: all): names.add o.name
       var msg = "unknown option: " & shown
       if result.command.len > 0: msg.add " (for " & result.command & ")"
-      let owners = spec.ownersOf(key, isShort)
+      var owners: seq[string]
+      ownersOf(spec.commands, "", key, isShort, owners)
       if owners.len > 0: msg.add "; it is an option of " & owners.join(", ")
       return Parsed(status: psUnknownOption, command: result.command, error: msg,
                     suggestion: (if isShort or owners.len > 0: "" else: nearest(key, names)))
@@ -354,44 +435,94 @@ proc optLines(opts: seq[OptSpec]; view: HelpView): seq[string] {.raises: [].} =
     if view == hvAll and o.whenNeeded.len > 0:
       result.add "  " & repeat(' ', mark.len) & "  when: " & o.whenNeeded
 
-proc cmdLine(spec: CliSpec; c: CmdSpec): string {.raises: [].} =
-  result = spec.name & " " & c.name
+type Shown = tuple[level: int, c: CmdSpec, label: string]
+
+proc label(prefix: string; c: CmdSpec): string {.raises: [].} =
+  result = prefix & " " & c.name
   if c.args.len > 0: result.add " " & c.args
+
+proc walk(cs: seq[CmdSpec]; prefix: string; level, depth: int; view: HelpView;
+          acc: var seq[Shown]) {.raises: [].} =
+  ## The commands a help shows, in order: T1 only for a person, every tier
+  ## otherwise, down to depth levels (0: every level).
+  for c in cs:
+    if view == hvHuman and c.tier != t1: continue
+    acc.add (level, c, label(prefix, c))
+    if depth == 0 or level < depth:
+      walk(c.commands, prefix & " " & c.name, level + 1, depth, view, acc)
+
+proc countAll(cs: seq[CmdSpec]): int {.raises: [].} =
+  for c in cs: result += 1 + countAll(c.commands)
+
+proc countWithin(cs: seq[CmdSpec]; depth: int): int {.raises: [].} =
+  if depth <= 0: return 0
+  for c in cs: result += 1 + countWithin(c.commands, depth - 1)
+
+proc commandLines(shown: seq[Shown]; view: HelpView): seq[string] {.raises: [].} =
+  var w = 0
+  for s in shown: w = max(w, 2 * (s.level - 1) + s.label.len)
+  for s in shown:
+    let lead = repeat(' ', 2 * (s.level - 1))
+    let mark = if view == hvAll: "[" & $s.c.tier & "] " else: ""
+    result.add "  " & lead & mark & pad(s.label, w - lead.len) & s.c.help
+    if view == hvAll and s.c.whenNeeded.len > 0:
+      result.add "  " & lead & repeat(' ', mark.len) & "  when: " & s.c.whenNeeded
+    if view == hvAll:
+      for l in optLines(s.c.options, hvAll): result.add "    " & lead & l
 
 proc renderJson(spec: CliSpec): string {.raises: [].}
 
-proc render*(spec: CliSpec; view: HelpView; command = ""): string {.raises: [].} =
-  ## The help text for `view`. With `command`, the help of that command only.
+proc render*(spec: CliSpec; view: HelpView; command = "";
+             depth = DefaultHelpDepth): string {.raises: [].} =
+  ## The help text for `view`. With `command` (its words, "plugin run"),
+  ## the help of that command only. `depth` levels of commands are shown, 0 for every level.
   if view == hvJson: return renderJson(spec)
   var lines: seq[string]
-  let idx = spec.findCmd(command)
-  if idx >= 0:
-    let c = spec.commands[idx]
-    lines.add "Usage: " & cmdLine(spec, c) & " [options]"
+  let (found, path) = spec.findPath(command)
+  let at = if found: path else: @[]
+  let kids = spec.childrenAt(at)
+  var words: seq[string]
+  block:
+    var cs = spec.commands
+    for k in at:
+      words.add cs[k].name
+      let next = cs[k].commands  # through a copy, as in childrenAt
+      cs = next
+  let where = spec.name & (if words.len > 0: " " & words.join(" ") else: "")
+  var shown: seq[Shown]
+  walk(kids, where, 1, depth, view, shown)
+  if at.len > 0:
+    let c = spec.nodeAt(at)
+    lines.add "Usage: " & where &
+      (if kids.len > 0: " <command>" elif c.args.len > 0: " " & c.args else: "") & " [options]"
     lines.add ""
     lines.add c.help
     if view == hvAll and c.whenNeeded.len > 0: lines.add "When: " & c.whenNeeded
-    let ol = optLines(c.options & spec.global, view)
+    if shown.len > 0:
+      lines.add ""
+      lines.add "Commands:"
+      lines.add commandLines(shown, view)
+    # its own options first, then those of the commands above it, then the global ones
+    var opts = c.options
+    var cs = spec.commands
+    var above: seq[seq[OptSpec]]
+    for k in at[0 ..< at.high]:
+      above.add cs[k].options
+      let next = cs[k].commands  # through a copy, as in childrenAt
+      cs = next
+    for i in countdown(above.high, 0): opts.add above[i]
+    opts.add spec.global
+    let ol = optLines(opts, view)
     if ol.len > 0:
       lines.add ""
       lines.add "Options:"
       lines.add ol
   else:
     lines.add spec.name & " — " & spec.summary
-    if spec.commands.len > 0:
+    if shown.len > 0:
       lines.add ""
       lines.add "Commands:"
-      var w = 0
-      for c in spec.commands:
-        if view == hvAll or c.tier == t1: w = max(w, cmdLine(spec, c).len)
-      for c in spec.commands:
-        if view == hvHuman and c.tier != t1: continue
-        let mark = if view == hvAll: "[" & $c.tier & "] " else: ""
-        lines.add "  " & mark & pad(cmdLine(spec, c), w) & c.help
-        if view == hvAll and c.whenNeeded.len > 0:
-          lines.add "  " & repeat(' ', mark.len) & "  when: " & c.whenNeeded
-        if view == hvAll:
-          for l in optLines(c.options, hvAll): lines.add "    " & l
+      lines.add commandLines(shown, view)
     let gl = optLines(spec.global, view)
     if gl.len > 0:
       lines.add ""
@@ -408,17 +539,18 @@ proc render*(spec: CliSpec; view: HelpView; command = ""): string {.raises: [].}
         lines.add ""
         lines.add "Exit codes:"
         for x in spec.exits: lines.add "  " & $x.code & "  " & x.meaning
+  let hidden = countAll(kids) - shown.len
   if view == hvHuman:
-    var hidden = 0
-    if idx < 0:   # the help of one command points at that command, whatever else is hidden
-      for c in spec.commands:
-        if c.tier != t1: inc hidden
+    # point at every level when --help=all alone would still leave some out
+    let deeper = if countAll(kids) > countWithin(kids, DefaultHelpDepth): ":0" else: ""
     lines.add ""
     if hidden > 0:
-      lines.add $hidden & " more commands and every option: " & spec.name & " --help=all"
+      lines.add $hidden & " more commands and every option: " & where & " --help=all" & deeper
     else:
-      lines.add "Every option: " & spec.name &
-        (if idx >= 0: " " & command else: "") & " --help=all"
+      lines.add "Every option: " & where & " --help=all"
+  elif hidden > 0:
+    lines.add ""
+    lines.add $hidden & " more commands below: " & where & " --help=all:0"
   lines.join("\n") & "\n"
 
 proc toJson(o: OptSpec): JsonNode {.raises: [].} =
@@ -430,15 +562,20 @@ proc toJson(o: OptSpec): JsonNode {.raises: [].} =
   if o.whenNeeded.len > 0: result["whenNeeded"] = %o.whenNeeded
   if o.required: result["required"] = %true
 
+proc toJson(c: CmdSpec): JsonNode {.raises: [].} =
+  var opts = newJArray()
+  for o in c.options: opts.add toJson(o)
+  result = %*{"name": c.name, "tier": $c.tier, "help": c.help, "options": opts}
+  if c.args.len > 0: result["args"] = %c.args
+  if c.whenNeeded.len > 0: result["whenNeeded"] = %c.whenNeeded
+  if c.commands.len > 0:
+    var subs = newJArray()
+    for s in c.commands: subs.add toJson(s)
+    result["commands"] = subs
+
 proc renderJson(spec: CliSpec): string {.raises: [].} =
   var cmds = newJArray()
-  for c in spec.commands:
-    var opts = newJArray()
-    for o in c.options: opts.add toJson(o)
-    var j = %*{"name": c.name, "tier": $c.tier, "help": c.help, "options": opts}
-    if c.args.len > 0: j["args"] = %c.args
-    if c.whenNeeded.len > 0: j["whenNeeded"] = %c.whenNeeded
-    cmds.add j
+  for c in spec.commands: cmds.add toJson(c)
   var glob = newJArray()
   for o in spec.global: glob.add toJson(o)
   var env = newJArray()
@@ -469,7 +606,7 @@ proc handle*(spec: CliSpec; argv: seq[string]): Parsed {.raises: [].} =
   case result.status
   of psOk: discard
   of psHelp:
-    try: stdout.write render(spec, result.view, result.command)
+    try: stdout.write render(spec, result.view, result.command, result.depth)
     except IOError: quit(1)
     quit(0)
   else:

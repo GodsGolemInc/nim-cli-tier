@@ -482,3 +482,142 @@ suite "every rule of the declaration":
     var s = CliSpec(name: "x", env: @[envVar("A", t2, "h")])
     for i in 1 .. MaxT1Commands: s.commands.add cmd("c" & $i, t1, "h")
     check validate(s).len == 0
+
+let tree = CliSpec(name: "app", summary: "s",
+  global: @[opt("verbose", t2, "Say more", short = 'v')],
+  commands: @[
+    cmd("add", t1, "Add", args = "<text>"),
+    cmd("plugin", t1, "Plugins", options = @[opt("dir", t2, "Where plugins live", value = "<dir>")], commands = @[
+      cmd("run", t1, "Run a plugin", args = "<name>", options = @[opt("config", t1, "Its config", value = "<file>")]),
+      cmd("list", t1, "List plugins"),
+      cmd("cache", t2, "The plugin cache", commands = @[
+        cmd("clear", t3, "Clear it", whenNeeded = "a plugin runs an old version")])])])
+
+suite "commands under commands":
+  # SPEC: CLITIER-10
+  test "Given commands under a command, When the words name a path, Then the command is that path and its options are read":
+    let p = parse(tree, @["plugin", "run", "--config=c", "x"])
+    check p.status == psOk
+    check p.command == "plugin run"
+    check p.get("config") == "c"
+    check p.positionals == @["x"]
+    check parse(tree, @["plugin", "cache", "clear"]).command == "plugin cache clear"
+
+  # SPEC: CLITIER-10
+  test "Given an option of a command, When it is given before or after a command under it, Then the command under it takes it":
+    check parse(tree, @["plugin", "--dir", "d", "run", "x"]).get("dir") == "d"
+    check parse(tree, @["plugin", "run", "--dir=d", "x"]).get("dir") == "d"
+
+  # SPEC: CLITIER-10
+  test "Given an option of a command below, When given to the command above, Then it is an error naming its command":
+    let p = parse(tree, @["plugin", "--config=c"])
+    check p.status == psUnknownOption
+    check p.error == "unknown option: --config (for plugin); it is an option of plugin run"
+
+  # SPEC: CLITIER-10
+  test "Given a command with commands under it, When no word follows it, Then the command is that command":
+    let p = parse(tree, @["plugin"])
+    check p.status == psOk
+    check p.command == "plugin"
+
+  # SPEC: CLITIER-10
+  test "Given an unknown word under a command, When parsed, Then it is an unknown command with the nearest one under that command":
+    let p = parse(tree, @["plugin", "rnu"])
+    check p.status == psUnknownCommand
+    check p.error == "unknown command: plugin rnu"
+    check p.suggestion == "run"
+
+  # SPEC: CLITIER-11
+  test "Given --help with or without a depth, When parsed, Then the depth is 2 unless all:N gives it, and 0 means every level":
+    check parse(tree, @["--help"]).depth == 2
+    check parse(tree, @["--help=all"]).depth == 2
+    let three = parse(tree, @["plugin", "--help=all:3"])
+    check three.view == hvAll
+    check three.depth == 3
+    check three.command == "plugin"
+    check parse(tree, @["--help=all:0"]).depth == 0
+    for bad in ["--help=all:", "--help=all:x", "--help=all:-1", "--help=all:1000"]:
+      check parse(tree, @[bad]).status == psBadHelpView
+
+  # SPEC: CLITIER-11
+  test "Given three levels, When --help is read, Then two levels of T1 commands appear and the rest are counted":
+    check render(tree, hvHuman) == """
+app — s
+
+Commands:
+  app add <text>           Add
+  app plugin               Plugins
+    app plugin run <name>  Run a plugin
+    app plugin list        List plugins
+
+2 more commands and every option: app --help=all:0
+"""
+
+  # SPEC: CLITIER-11
+  test "Given three levels, When --help=all is read, Then two levels appear with their options and the deeper ones are counted":
+    check render(tree, hvAll) == """
+app — s
+
+Commands:
+  [T1] app add <text>           Add
+  [T1] app plugin               Plugins
+      [T2] --dir=<dir>  Where plugins live
+    [T1] app plugin run <name>  Run a plugin
+        [T1] --config=<file>  Its config
+    [T1] app plugin list        List plugins
+    [T2] app plugin cache       The plugin cache
+
+Options (every command):
+  [T2] -v, --verbose  Say more
+
+1 more commands below: app --help=all:0
+"""
+
+  # SPEC: CLITIER-11
+  test "Given a depth of 0 or 1, When --help=all is read, Then every level or one level appears":
+    let every = render(tree, hvAll, depth = 0)
+    check "[T3] app plugin cache clear" in every
+    check "when: a plugin runs an old version" in every
+    check "more commands below" notin every
+    let one = render(tree, hvAll, depth = 1)
+    check "app plugin run" notin one
+    check "4 more commands below: app --help=all:0" in one
+
+  # SPEC: CLITIER-11
+  test "Given a command with commands under it, When its --help is read, Then its commands appear two levels down":
+    check render(tree, hvHuman, "plugin") == """
+Usage: app plugin <command> [options]
+
+Plugins
+
+Commands:
+  app plugin run <name>  Run a plugin
+  app plugin list        List plugins
+
+2 more commands and every option: app plugin --help=all
+"""
+
+  # SPEC: CLITIER-11
+  test "Given commands under commands, When --help=json is read, Then every level is there":
+    let j = parseJson(render(tree, hvJson))
+    check j["commands"][1]["commands"][2]["commands"][0]["name"].getStr == "clear"
+    check not j["commands"][0].hasKey("commands")
+
+  # SPEC: CLITIER-12
+  test "Given the tree, When validated, Then nothing is reported":
+    check validate(tree).len == 0
+
+  # SPEC: CLITIER-12
+  test "Given one broken rule of the tree at a time, When validated, Then exactly that one is reported":
+    proc c(o: varargs[CmdSpec]): CliSpec = CliSpec(name: "x", global: @[opt("g", t2, "h")], commands: @o)
+    var many = cmd("p", t1, "h")
+    for i in 0 .. MaxT1Commands: many.commands.add cmd("c" & $i, t1, "h")
+    for (s, says) in [
+        (c(cmd("p", t1, "h", args = "<a>", commands = @[cmd("q", t1, "h")])), "command p has commands, so it cannot take <a>"),
+        (c(cmd("p", t1, "h", options = @[opt("o", t2, "h")], commands = @[cmd("q", t1, "h", options = @[opt("o", t2, "h")])])),
+         "command p q: --o is also an option of p"),
+        (c(cmd("p", t1, "h", commands = @[cmd("q", t1, "h", options = @[opt("g", t2, "h")])])), "command p q: --g is also a global option"),
+        (c(cmd("p", t1, "h", commands = @[cmd("q", t3, "h")])), "T3 command p q does not say when it is needed"),
+        (c(cmd("p", t1, "h", commands = @[cmd("q", t1, "h"), cmd("q", t1, "h")])), "command p q is declared twice"),
+        (c(many), "under p: " & $(MaxT1Commands + 1) & " T1 commands; at most " & $MaxT1Commands)]:
+      check validate(s) == @[says]
