@@ -12,6 +12,8 @@ A `--help` that lists everything is more than a person can use. A `--help` cut d
 
 `--help=json` prints the declaration as JSON.
 
+The three tiers come from [a post by mizchi](https://x.com/mizchi/status/2133792097744670893), who proposed sorting the arguments of AI-written CLIs this way because there were too many of them: a `--help` showing T2 and above is more than a person can use, T1 alone is too coarse for an agent, so every subcommand and every argument needs its own tier.
+
 ## Use
 
 ```nim
