@@ -29,6 +29,7 @@ type
     env*: string         ## environment variable that also sets it
     whenNeeded*: string  ## required for T3: the symptom that calls for it
     required*: bool      ## must be given; shown by --help whatever its tier, not counted in the T1 limit
+    bare*: string        ## the value when given alone; non-empty makes the value optional (CLITIER-13)
 
   CmdSpec* = object
     name*: string
@@ -88,10 +89,12 @@ const
   DefaultHelpDepth* = 2 ## levels of commands a help shows unless --help=all:N says otherwise
 
 proc opt*(name: string; tier: Tier; help: string; value = ""; default = "";
-          env = ""; whenNeeded = ""; short = '\0'; required = false): OptSpec {.raises: [].} =
+          env = ""; whenNeeded = ""; short = '\0'; required = false;
+          bare = ""): OptSpec {.raises: [].} =
   ## The tier is a required argument: an option cannot be declared without one.
   OptSpec(name: name, short: short, tier: tier, value: value, help: help,
-          default: default, env: env, whenNeeded: whenNeeded, required: required)
+          default: default, env: env, whenNeeded: whenNeeded, required: required,
+          bare: bare)
 
 proc cmd*(name: string; tier: Tier; help: string; args = "";
           options: seq[OptSpec] = @[]; whenNeeded = "";
@@ -122,6 +125,8 @@ proc checkOpts(where: string; opts: seq[OptSpec]; errs: var seq[string]) {.raise
     if o.tier == t1 and not o.required: inc nT1
     if o.required and o.value.len == 0:
       errs.add where & ": required option --" & o.name & " must take a value"
+    if o.bare.len > 0 and o.value.len == 0:
+      errs.add where & ": option --" & o.name & " has a bare value, so it must take a value"
     if o.required and o.tier == t3:
       errs.add where & ": required option --" & o.name & " cannot be T3; a person must see it"
   if nT1 > MaxT1Options:
@@ -294,15 +299,15 @@ proc parse*(spec: CliSpec; argv: seq[string]): Parsed {.raises: [].} =
   var seen: seq[tuple[key, val: string, hasVal, isShort: bool]]
   var i = 0
   var onlyPositionals = false
-  proc takesValue(key: string; isShort: bool): bool =
+  proc valueKind(key: string; isShort: bool): tuple[takes, optional: bool] =
     # Two commands may use one name for a flag and for a value option, so the
     # commands reached so far decide. Before them, any command's option will do.
     if path.len > 0:
       let own = spec.optionsFor(path)
       let k = lookup(own, key, isShort)
-      if k >= 0: return own[k].value.len > 0
+      if k >= 0: return (own[k].value.len > 0, own[k].bare.len > 0)
     let k = lookup(all, key, isShort)
-    k >= 0 and all[k].value.len > 0
+    if k >= 0: (all[k].value.len > 0, all[k].bare.len > 0) else: (false, false)
   while i < argv.len:
     let a = argv[i]
     inc i
@@ -333,7 +338,8 @@ proc parse*(spec: CliSpec; argv: seq[string]): Parsed {.raises: [].} =
       let sep = body.find({'=', ':'})
       if sep >= 0:
         seen.add (body[0 ..< sep], body[sep + 1 .. ^1], true, false)
-      elif body != "help" and takesValue(body, false) and i < argv.len:
+      elif body != "help" and i < argv.len and (let vk = valueKind(body, false); vk.takes and not vk.optional):
+        # an option whose value may be left out never takes the next word (CLITIER-13)
         seen.add (body, argv[i], true, false)
         inc i
       else:
@@ -344,7 +350,14 @@ proc parse*(spec: CliSpec; argv: seq[string]): Parsed {.raises: [].} =
       while j < a.len:
         let k = $a[j]
         inc j
-        if k != "h" and takesValue(k, true):
+        let vk = if k != "h": valueKind(k, true) else: (false, false)
+        if vk.takes and vk.optional:
+          # only a sign gives it a value; otherwise the next letters are other flags
+          if j < a.len and a[j] in {'=', ':'}:
+            seen.add (k, a[j + 1 .. ^1], true, true)
+            break
+          seen.add (k, "", false, true)
+        elif vk.takes:
           if j < a.len:
             let rest = if a[j] in {'=', ':'}: a[j + 1 .. ^1] else: a[j .. ^1]
             seen.add (k, rest, true, true)
@@ -396,10 +409,13 @@ proc parse*(spec: CliSpec; argv: seq[string]): Parsed {.raises: [].} =
                       error: shown & " takes no value")
       result.values.add (o.name, "true")
     else:
-      if not hasVal:
+      if not hasVal and o.bare.len > 0:
+        result.values.add (o.name, o.bare)
+      elif not hasVal:
         return Parsed(status: psMissingValue, command: result.command,
                       error: shown & " needs a value " & o.value)
-      result.values.add (o.name, val)
+      else:
+        result.values.add (o.name, val)
   for o in known:
     if o.required and not result.has(o.name):
       return Parsed(status: psMissingRequired, command: result.command,
@@ -411,12 +427,14 @@ proc parse*(spec: CliSpec; argv: seq[string]): Parsed {.raises: [].} =
 
 proc optLabel(o: OptSpec): string {.raises: [].} =
   result = "--" & o.name
-  if o.value.len > 0: result.add "=" & o.value
+  if o.bare.len > 0: result.add "[=" & o.value & "]"
+  elif o.value.len > 0: result.add "=" & o.value
   if o.short != '\0': result = "-" & $o.short & ", " & result
 
 proc optNote(o: OptSpec): string {.raises: [].} =
   var parts: seq[string]
   if o.required: parts.add "required"
+  if o.bare.len > 0: parts.add "alone: " & o.bare
   if o.default.len > 0: parts.add "default: " & o.default
   if o.env.len > 0: parts.add "env: " & o.env
   if parts.len > 0: result = " [" & parts.join(", ") & "]"
@@ -561,6 +579,7 @@ proc toJson(o: OptSpec): JsonNode {.raises: [].} =
   if o.env.len > 0: result["env"] = %o.env
   if o.whenNeeded.len > 0: result["whenNeeded"] = %o.whenNeeded
   if o.required: result["required"] = %true
+  if o.bare.len > 0: result["bare"] = %o.bare
 
 proc toJson(c: CmdSpec): JsonNode {.raises: [].} =
   var opts = newJArray()

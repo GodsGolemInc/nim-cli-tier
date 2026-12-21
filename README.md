@@ -50,7 +50,7 @@ Ask in this order.
 2. Does it combine, check or narrow a result (`--json`, filters, `--dry-run`, limits)? T2.
 3. Is it where the state lives, recovery, force, or a known trap? T3. Write `whenNeeded` as the symptom ("list is empty although notes were added"), because a symptom is what an agent has when it looks.
 
-An option that must be given is `required = true`.
+An option that must be given is `required = true`. An option whose value may be left out (`--net` as well as `--net:nat`) names the value it then has with `bare = "nat"`; a value is given only after `=` or `:`, never as the next word.
 
 ## Behaviour
 
@@ -68,6 +68,7 @@ The tests name these rules.
 - **CLITIER-11**: `--help` and `--help=all` show commands two levels down from where they are asked. `--help=all:N` shows N levels, `--help=all:0` every level; the rest are counted at the end. `--help=json` always has every level.
 - **CLITIER-12**: `validate` also reports, at every level, a command with commands under it that declares positionals, an option that repeats one of a command above or a global one, more than 7 T1 commands under one command, and a name declared twice under one command.
 - **CLITIER-09**: a `required` option appears in `--help` whatever its tier and does not count toward the T1 limit; leaving it out is an error. A flag or a T3 option cannot be required.
+- **CLITIER-13**: an option with `bare` has that value when given alone and `v` when given `=v` or `:v`; it never takes the next word, and its short name alone leaves the following letters to other flags. `--x=` is an empty value. Help shows `--x[=<v>]` with `alone: <bare>`.
 
 ## Building
 

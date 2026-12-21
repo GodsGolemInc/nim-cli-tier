@@ -1,4 +1,4 @@
-## External tests of nim-cli-tier. CLITIER-01 to 09 name the rules of its behaviour.
+## External tests of nim-cli-tier. CLITIER-01 to 13 name the rules of its behaviour.
 
 import std/[unittest, osproc, strutils, json]
 import cli_tier
@@ -621,3 +621,52 @@ Commands:
         (c(cmd("p", t1, "h", commands = @[cmd("q", t1, "h"), cmd("q", t1, "h")])), "command p q is declared twice"),
         (c(many), "under p: " & $(MaxT1Commands + 1) & " T1 commands; at most " & $MaxT1Commands)]:
       check validate(s) == @[says]
+
+
+suite "an option whose value may be left out":
+  let k = CliSpec(name: "k",
+    global: @[opt("net", t1, "Network", value = "<mode>", bare = "nat", short = 'n'),
+              opt("verbose", t2, "Say more", short = 'v')],
+    commands: @[cmd("run", t1, "Run an image", args = "<image>")])
+
+  # SPEC: CLITIER-13
+  test "Given --net alone, When parsed, Then it has the bare value and the next word stays the command":
+    let p = parse(k, @["--net", "run", "img"])
+    check p.status == psOk
+    check p.get("net") == "nat"
+    check p.command == "run"
+    check p.positionals == @["img"]
+
+  # SPEC: CLITIER-13
+  test "Given --net=v and --net:v, When parsed, Then it has v":
+    check parse(k, @["--net=none", "run"]).get("net") == "none"
+    check parse(k, @["--net:none", "run"]).get("net") == "none"
+
+  # SPEC: CLITIER-13
+  test "Given --net= with nothing after the sign, When parsed, Then its value is empty, not the bare one":
+    let p = parse(k, @["--net=", "run"])
+    check p.status == psOk
+    check p.has("net")
+    check p.get("net", "unset") == ""
+
+  # SPEC: CLITIER-13
+  test "Given the short name, When parsed alone, with a sign or in a cluster, Then it is read like the long one":
+    check parse(k, @["-n", "run"]).get("net") == "nat"
+    check parse(k, @["-n=none", "run"]).get("net") == "none"
+    check parse(k, @["-n:none", "run"]).get("net") == "none"
+    let c = parse(k, @["-nv", "run"])
+    check c.status == psOk
+    check c.get("net") == "nat"
+    check c.get("verbose") == "true"
+
+  # SPEC: CLITIER-13
+  test "Given the option, When help is read, Then it shows the value may be left out and what it then means":
+    let h = render(k, hvHuman)
+    check "-n, --net[=<mode>]" in h
+    check "alone: nat" in h
+    check parseJson(render(k, hvJson))["global"][0]["bare"].getStr == "nat"
+
+  # SPEC: CLITIER-13
+  test "Given a bare value on an option that takes no value, When validated, Then exactly that is reported":
+    let s = CliSpec(name: "x", global: @[opt("net", t2, "h", bare = "nat")])
+    check validate(s) == @["global: option --net has a bare value, so it must take a value"]
