@@ -6,7 +6,7 @@ license       = "Apache-2.0"
 srcDir        = "src"
 
 # Dependencies
-requires "nim >= 2.0.0"
+requires "nim >= 2.4.0"
 
 task test, "Run the test suite":
   exec "nim test"

@@ -72,7 +72,7 @@ The tests name these rules.
 
 ## Building
 
-Nim 2.0 or later, no other dependency. The package is not on the nimble registry: put it beside your project and add this to your `nim.cfg`.
+Nim 2.4 or later, no other dependency. The package is not on the nimble registry: put it beside your project and add this to your `nim.cfg`.
 
 ```
 --path:"../nim-cli-tier/src"
